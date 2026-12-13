@@ -109,6 +109,12 @@ data class CalibreBatchDraftItem(
             return CalibreBatchDraftItem(file = file, title = parsed.title, author = parsed.author, parsed = parsed)
         }
     }
+
+    /** Title/author re-parsed from the file name — the sheet's "Author after last dash" toggle. */
+    fun reparsedFromFileName(authorLast: Boolean): CalibreBatchDraftItem {
+        val parsed = MetadataUtils.extractMetadata(file.displayName, authorLast)
+        return copy(title = parsed.title, author = parsed.author, parsed = parsed)
+    }
 }
 
 /** Missing-author entries first, then ones to review, then the rest — each group in its original
@@ -235,6 +241,9 @@ fun CalibreBatchConfirmationSheet(
             tonalElevation = 6.dp,
         ) {
             Column(modifier = Modifier.fillMaxWidth().fillMaxHeight().padding(16.dp)) {
+                // "Title - Author" naming instead of "Author - Title": the parser takes the author
+                // from after the LAST dash. Also governs the re-derive buttons while on.
+                var authorLast by remember { mutableStateOf(false) }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -284,7 +293,7 @@ fun CalibreBatchConfirmationSheet(
                             items.forEachIndexed { index, item ->
                                 val locked = rowMatchCache["$index-${item.file.id}"]?.isUuidMatched == true
                                 if (!locked) {
-                                    MetadataUtils.extractMetadataFromTitleText(item.title)?.let { parsed ->
+                                    MetadataUtils.extractMetadataFromTitleText(item.title, authorLast)?.let { parsed ->
                                         onItemChange(item.copy(title = parsed.title, author = parsed.author, parsed = parsed))
                                     }
                                 }
@@ -298,6 +307,38 @@ fun CalibreBatchConfirmationSheet(
                     }
                 }
 
+                // Flipping the toggle (either way) re-parses every entry's title/author from its
+                // file name with the chosen dash rule — a deliberate reset, so manual edits to
+                // title/author are replaced. UUID-locked rows are skipped like the bulk buttons above.
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            authorLast = !authorLast
+                            items.forEachIndexed { index, item ->
+                                val locked = rowMatchCache["$index-${item.file.id}"]?.isUuidMatched == true
+                                if (!locked) onItemChange(item.reparsedFromFileName(authorLast))
+                            }
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Author after last dash",
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                        Text(
+                            text = "\"Title - Series - Author\" — re-reads every file name",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = authorLast,
+                        onCheckedChange = null,
+                        modifier = Modifier.scale(0.75f),
+                    )
+                }
                 Spacer(Modifier.height(8.dp))
 
                 // Starts retracted — this is a bulk-edit tool, not something reached for on
@@ -444,6 +485,7 @@ fun CalibreBatchConfirmationSheet(
                             index = if (items.size > 1) index + 1 else null,
                             sizeBytes = sizeProgress?.sizesById?.get(item.file.id) ?: item.file.size,
                             previousAuthor = items.getOrNull(index - 1)?.author,
+                            authorLast = authorLast,
                             checkExists = checkExists,
                             checkExistsByUuid = checkExistsByUuid,
                             checkQueuedForSend = checkQueuedForSend,
@@ -632,6 +674,7 @@ private fun CalibreBatchRow(
     index: Int?,
     sizeBytes: Long,
     previousAuthor: String?,
+    authorLast: Boolean,
     checkExists: suspend (String, String, String) -> Long?,
     checkExistsByUuid: suspend (String) -> CalibreBookMatch?,
     checkQueuedForSend: (Long, String) -> Boolean,
@@ -946,7 +989,7 @@ private fun CalibreBatchRow(
                             )
                             CompactIconButton(
                                 onClick = {
-                                    MetadataUtils.extractMetadataFromTitleText(item.title)?.let { parsed ->
+                                    MetadataUtils.extractMetadataFromTitleText(item.title, authorLast)?.let { parsed ->
                                         onChange(item.copy(title = parsed.title, author = parsed.author, parsed = parsed))
                                     }
                                 },

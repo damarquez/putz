@@ -85,6 +85,43 @@ class TitleTextParsingTest {
         assertNull(noAuthor.pendingReview(noAuthor.title, "")) // reported via authorMissing instead
     }
 
+    // --- author after the last dash ("Title - Author" naming) ---------------------------------
+
+    private fun parseAuthorLast(fileName: String) = MetadataUtils.extractMetadata(fileName, authorLast = true)
+
+    @Test
+    fun `author last takes the author from after the last spaced dash`() {
+        assertEquals(
+            ParsedName("My Bookname - Book Series 1", "John Doe"),
+            parseAuthorLast("My Bookname - Book Series 1 - John Doe (epub).epub"),
+        )
+        assertEquals(ParsedName("The Stand", "Stephen King"), parseAuthorLast("The Stand - Stephen King.epub"))
+        assertEquals(ParsedName("Spider-Man Tales", "Stan Lee"), parseAuthorLast("Spider-Man Tales - Stan Lee (epub).epub"))
+    }
+
+    @Test
+    fun `author last applies the same review rules to unspaced dashes`() {
+        assertEquals(ParsedName("The Stand", "Stephen King", ParseIssue.UNSPACED_DASH), parseAuthorLast("The Stand-Stephen King (epub).epub"))
+        assertEquals(ParsedName("The Stand", "Stephen King", ParseIssue.UNSPACED_DASH), parseAuthorLast("The Stand -Stephen King.epub"))
+        // Last one-sided dash wins.
+        assertEquals(
+            ParsedName("Dune- Book 1", "Frank Herbert", ParseIssue.UNSPACED_DASH),
+            parseAuthorLast("Dune- Book 1 -Frank Herbert.epub"),
+        )
+        assertEquals(ParsedName("Jean-Paul-Nausea", "", ParseIssue.NO_AUTHOR), parseAuthorLast("Jean-Paul-Nausea.epub"))
+    }
+
+    @Test
+    fun `author last leaves by, parens and no-author rules unchanged`() {
+        assertEquals(ParsedName("Some Title", "Someone", ParseIssue.BY_AUTHOR), parseAuthorLast("Some Title by Someone (epub).epub"))
+        assertEquals(ParsedName("The Hobbit", "J.R.R. Tolkien", ParseIssue.PAREN_AUTHOR), parseAuthorLast("The Hobbit (J.R.R. Tolkien).epub"))
+        assertEquals(ParsedName("The Stand", "", ParseIssue.NO_AUTHOR), parseAuthorLast("The Stand (epub).epub"))
+        assertEquals(
+            ParsedName("Dune Vol. 2", "Frank Herbert"),
+            MetadataUtils.extractMetadataFromTitleText("Dune Vol. 2 - Frank Herbert", authorLast = true),
+        )
+    }
+
     // --- re-derive from the Title field -------------------------------------------------------
 
     @Test

@@ -263,10 +263,14 @@ object MetadataUtils {
             issue?.takeIf { it != ParseIssue.NO_AUTHOR && title == this.title && author == this.author }
     }
 
-    fun extractMetadata(fileName: String): ParsedName {
+    /**
+     * [authorLast] flips the dash rules for "Title - Author" naming: the author is taken from
+     * after the LAST dash instead of before the first (see [parseName]).
+     */
+    fun extractMetadata(fileName: String, authorLast: Boolean = false): ParsedName {
         val stem = cleanStubSuffix(fileName).substringBeforeLast('.')
         val asin = kindleAsin(fileName)
-        val parsed = parseName(stem)
+        val parsed = parseName(stem, authorLast)
         // An ASIN-named Kindle file never has an author in its name; the daemon reads it from the book.
         return if (asin != null && parsed.issue == ParseIssue.NO_AUTHOR) parsed.copy(issue = null, asin = asin)
         else parsed.copy(asin = asin)
@@ -279,8 +283,8 @@ object MetadataUtils {
      * ("Tolkien, J.R.R. - The Hobbit", "Dune Vol. 2") survives. Returns null when no title/author
      * pattern matches, so callers leave both fields as they are instead of blanking the author.
      */
-    fun extractMetadataFromTitleText(text: String): ParsedName? =
-        parseName(text.trim()).takeIf { it.issue != ParseIssue.NO_AUTHOR }
+    fun extractMetadataFromTitleText(text: String, authorLast: Boolean = false): ParsedName? =
+        parseName(text.trim(), authorLast).takeIf { it.issue != ParseIssue.NO_AUTHOR }
 
     /** Some release naming conventions mix dash characters (e.g. an en-dash after the author but
      * a plain hyphen before the title) or slip in a non-breaking/unicode space next to just one
@@ -310,8 +314,13 @@ object MetadataUtils {
      *  5. Nothing matched: whole name as title, blank author, flagged [ParseIssue.NO_AUTHOR].
      * Format/junk tags like "(epub)" are removed first, so they can never be taken as the author —
      * a name whose only parens are "(epub)" falls through to the dash rules or to NO_AUTHOR.
+     *
+     * [authorLast] mirrors rules 1 and 2 for "Title - Author" naming: the author is what follows
+     * the LAST " - " (or the last one-sided dash), and everything before it is the title, e.g.
+     * "My Book - Series 1 - John Doe (epub)" → title "My Book - Series 1", author "John Doe".
+     * Rules 3–5 already read the author from the end, so they're unchanged.
      */
-    private fun parseName(rawName: String): ParsedName {
+    private fun parseName(rawName: String, authorLast: Boolean = false): ParsedName {
         val name = stripJunkParens(normalizeSeparators(rawName)).replace(Regex("\\s+"), " ").trim()
 
         // Pattern: Author - Title (either side may itself contain " - " separated parts or a
@@ -320,15 +329,22 @@ object MetadataUtils {
         // only the half currently guessed to be the title).
         val dashParts = name.split(" - ")
         if (dashParts.size >= 2) {
-            val rawTitle = dashParts.drop(1).joinToString(" - ") { it.trim() }
-            return ParsedName(cleanParsedPart(rawTitle), cleanParsedPart(dashParts[0]))
+            return if (authorLast) {
+                val rawTitle = dashParts.dropLast(1).joinToString(" - ") { it.trim() }
+                ParsedName(cleanParsedPart(rawTitle), cleanParsedPart(dashParts.last()))
+            } else {
+                val rawTitle = dashParts.drop(1).joinToString(" - ") { it.trim() }
+                ParsedName(cleanParsedPart(rawTitle), cleanParsedPart(dashParts[0]))
+            }
         }
 
-        val unspacedDash = ONE_SIDED_DASH.find(name)
+        val unspacedDash = (if (authorLast) ONE_SIDED_DASH.findAll(name).lastOrNull() else ONE_SIDED_DASH.find(name))
             ?: BARE_DASH.findAll(name).toList().singleOrNull()
         if (unspacedDash != null) {
-            val author = cleanParsedPart(name.substring(0, unspacedDash.range.first))
-            val title = cleanParsedPart(name.substring(unspacedDash.range.last + 1))
+            val before = cleanParsedPart(name.substring(0, unspacedDash.range.first))
+            val after = cleanParsedPart(name.substring(unspacedDash.range.last + 1))
+            val author = if (authorLast) after else before
+            val title = if (authorLast) before else after
             if (title.isNotEmpty() && author.isNotEmpty()) {
                 return ParsedName(title, author, ParseIssue.UNSPACED_DASH)
             }
