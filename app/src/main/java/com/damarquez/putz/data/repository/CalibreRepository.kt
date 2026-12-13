@@ -1683,7 +1683,17 @@ class CalibreRepository @Inject constructor(
     }
 
     suspend fun syncMetadataDb(googleAccount: String, destination: File): NetworkResult<Unit> {
-        val success = daemonTransport.downloadMetadataDb(googleAccount, destination)
+        // Download beside the live copy and swap it in with one rename. Streaming straight into
+        // metadata.db left a partial file there for minutes (427 MB at ~2.4 MB/s), and any
+        // screen that opened it meanwhile (duplicate checks, archive/transfer lookups) hit
+        // SQLITE_CORRUPT. Android's default corruption handler then removed the file (seen
+        // 2026-11-20 on the tablet: "DB wipe detected", file renamed to metadata.db.corrupt),
+        // so that sync verified nothing and lookups silently found no books.
+        val staging = File(destination.parentFile, "${destination.name}.download")
+        deleteSqliteFiles(staging)
+        val success = daemonTransport.downloadMetadataDb(googleAccount, staging) &&
+            withContext(Dispatchers.IO) { installMetadataDb(staging, destination) }
+        if (!success) deleteSqliteFiles(staging)
         if (success) {
             daemonTransport.getLibraryVersion(googleAccount)?.let { timestamp ->
                 settingsRepository.saveLastSyncTimestamp(timestamp)
@@ -1691,6 +1701,53 @@ class CalibreRepository @Inject constructor(
             }
         }
         return if (success) NetworkResult.Success(Unit) else NetworkResult.Error("Download failed")
+    }
+
+    /** Checks the downloaded copy and atomically replaces [destination] with it. */
+    private fun installMetadataDb(staging: File, destination: File): Boolean {
+        try {
+            // No-op error handler: a bad download must fail here, not be silently deleted.
+            // NO_LOCALIZED_COLLATORS keeps Android from adding its android_metadata table.
+            val params = android.database.sqlite.SQLiteDatabase.OpenParams.Builder()
+                .setOpenFlags(
+                    android.database.sqlite.SQLiteDatabase.OPEN_READWRITE or
+                        android.database.sqlite.SQLiteDatabase.NO_LOCALIZED_COLLATORS
+                )
+                .setErrorHandler { }
+                .setJournalMode("DELETE")
+                .build()
+            android.database.sqlite.SQLiteDatabase.openDatabase(staging, params).use { db ->
+                // The daemon publishes the file in WAL mode. Every reader here opens it
+                // read-only, so WAL buys nothing and only adds -wal/-shm side files beside a
+                // file that gets swapped out from under them. Rollback mode needs neither.
+                val mode = db.rawQuery("PRAGMA journal_mode=DELETE", null).use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+                val books = db.rawQuery("SELECT count(*) FROM books", null).use { c ->
+                    if (c.moveToFirst()) c.getLong(0) else 0L
+                }
+                if (!mode.equals("delete", ignoreCase = true) || books == 0L) {
+                    android.util.Log.e("CalibreRepository", "metadata download rejected: journal_mode=$mode, books=$books")
+                    return false
+                }
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("CalibreRepository", "metadata download rejected: can't open it", e)
+            return false
+        }
+        if (!staging.renameTo(destination)) {
+            android.util.Log.e("CalibreRepository", "metadata download: rename onto ${destination.name} failed")
+            return false
+        }
+        // Side files of the old WAL-mode copy; they don't belong to the new one.
+        for (suffix in listOf("-wal", "-shm", "-journal")) File(destination.path + suffix).delete()
+        // What Android's corruption handler left behind under the old scheme (~400 MB).
+        deleteSqliteFiles(File(destination.path + ".corrupt"))
+        return true
+    }
+
+    private fun deleteSqliteFiles(db: File) {
+        for (suffix in listOf("", "-wal", "-shm", "-journal")) File(db.path + suffix).delete()
     }
 
     suspend fun pollLibraryUpdates(googleAccount: String) {
@@ -2536,7 +2593,7 @@ class CalibreRepository @Inject constructor(
                 // Confirm-delete: verify the book / formats are gone from the library
                 action == "CONFIRM_DELETE_BOOK" -> !checkBookUuidExists(db, transfer.calibreBookUuid)
                 action == "CONFIRM_DELETE_FORMATS" -> checkFormatsDeleted(db, transfer.calibreBookUuid, transfer.lastRequestPayload)
-                else -> checkFormatsVerified(db, transfer.calibreBookUuid, transfer.batchData)
+                else -> checkFormatsVerified(db, transfer.calibreBookUuid, transfer.batchData, transfer.warnings)
             }
             if (verified) {
                 calibreTransferDao.updateTransfer(
@@ -2569,6 +2626,7 @@ class CalibreRepository @Inject constructor(
         db: android.database.sqlite.SQLiteDatabase,
         uuid: String,
         batchDataJson: String?,
+        warnings: String?,
     ): Boolean {
         val bookId = db.rawQuery("SELECT id FROM books WHERE uuid = ?", arrayOf(uuid)).use { cursor ->
             if (cursor.moveToFirst()) cursor.getLong(0) else return false
@@ -2576,8 +2634,10 @@ class CalibreRepository @Inject constructor(
         val libraryFormats = db.rawQuery("SELECT format FROM data WHERE book = ?", arrayOf(bookId.toString())).use { cursor ->
             buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
         }
-        val expectedFormats = expectedFormats(batchDataJson)
-        return libraryFormats.containsAll(expectedFormats)
+        val items = batchDataJson?.let {
+            try { json.decodeFromString<List<CalibreBatchItem>>(it) } catch (_: Exception) { null }
+        } ?: emptyList()
+        return TransferFormatCheck.formatsPresent(items, warnings, libraryFormats)
     }
 
     private fun checkFormatsDeleted(
@@ -2603,30 +2663,6 @@ class CalibreRepository @Inject constructor(
         return formats.none { it in libraryFormats }
     }
 
-    private fun expectedFormats(batchDataJson: String?): Set<String> {
-        val items = batchDataJson?.let {
-            try { json.decodeFromString<List<CalibreBatchItem>>(it) } catch (_: Exception) { null }
-        } ?: return emptySet()
-        return items.flatMap { item ->
-            when (item.type) {
-                "PACK" -> listOf("M4B")
-                // Archives can produce any set of formats; just verify the book exists
-                "ARCHIVE", "ARCHIVE_ENTRY" -> emptyList()
-                else -> {
-                    val ext = item.fileName.substringAfterLast('.', "").uppercase()
-                    // Daemon converts PRC to EPUB; Calibre auto-zips HTML/HTM on import;
-                    // the daemon packages a KFX-ZIP as KFX (CONTRACTS.md §6 "KFX books")
-                    when {
-                        ext == "PRC" -> listOf("EPUB")
-                        ext == "HTML" || ext == "HTM" -> listOf("ZIP")
-                        ext == "KFX-ZIP" -> listOf("KFX")
-                        ext.isNotEmpty() && ext.length <= 5 && !ext.contains(' ') -> listOf(ext)
-                        else -> emptyList()
-                    }
-                }
-            }
-        }.toSet()
-    }
 
     private fun getBookTags(db: android.database.sqlite.SQLiteDatabase, bookId: Long): String {
         val query = """
