@@ -63,6 +63,26 @@ class TitleTextParsingTest {
     }
 
     @Test
+    fun `broken or dotted authors need review even after a spaced dash`() {
+        assertEquals(ParsedName("Some Title", "Name (", ParseIssue.AUTHOR_ODD_CHARS), parse("Name ( - Some Title.epub"))
+        assertEquals(ParsedName("Some Title", "Name 2019", ParseIssue.AUTHOR_ODD_CHARS), parse("Name 2019 - Some Title.epub"))
+        assertEquals(ParsedName("Some Title", "A. B. Author", ParseIssue.AUTHOR_PERIODS), parse("A. B. Author - Some Title.epub"))
+        assertEquals(ParsedName("Some Title", "A. B. Author", ParseIssue.AUTHOR_PERIODS), parseAuthorLast("Some Title - A. B. Author.epub"))
+        // Real-name punctuation stays clean.
+        assertEquals(ParsedName("Some Title", "Jean-Paul O'Brien & Zoë Smith"), parse("Jean-Paul O'Brien & Zoë Smith - Some Title.epub"))
+        assertEquals(ParsedName("Some Title", "Ann Lee, Bob Ray"), parse("Ann Lee, Bob Ray - Some Title.epub"))
+        // A pattern's own flag wins; the entry is on review either way.
+        assertEquals(ParseIssue.UNSPACED_DASH, parse("A. Author-Some Title.epub").issue)
+    }
+
+    @Test
+    fun `flagged authors sort to the top with the other flagged rows`() {
+        val parsed = parse("A. B. Author - Some Title.epub")
+        assertEquals(ParseIssue.AUTHOR_PERIODS, parsed.pendingReview(parsed.title, parsed.author))
+        assertNull(parsed.pendingReview(parsed.title, "A B Author"))
+    }
+
+    @Test
     fun `kindle asin names may leave the author blank`() {
         val parsed = parse("B0GQ6VJ43X_EBOK.kfx-zip")
         assertNull(parsed.issue)
@@ -126,7 +146,10 @@ class TitleTextParsingTest {
 
     @Test
     fun `re-derive keeps periods that a file name parse would treat as an extension`() {
-        assertEquals(ParsedName("The Hobbit", "Tolkien, J.R.R."), MetadataUtils.extractMetadataFromTitleText("Tolkien, J.R.R. - The Hobbit"))
+        assertEquals(
+            ParsedName("The Hobbit", "Tolkien, J.R.R.", ParseIssue.AUTHOR_PERIODS),
+            MetadataUtils.extractMetadataFromTitleText("Tolkien, J.R.R. - The Hobbit"),
+        )
         assertEquals(ParsedName("Dune Vol. 2", "Frank Herbert"), MetadataUtils.extractMetadataFromTitleText("Frank Herbert - Dune Vol. 2"))
     }
 

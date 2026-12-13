@@ -240,6 +240,10 @@ object MetadataUtils {
         BY_AUTHOR("Author taken from \"by …\" — check it"),
         /** Author taken from trailing parentheses — they often hold a series or edition instead. */
         PAREN_AUTHOR("Author taken from the parentheses — check it"),
+        /** Author has periods ("A. B. Name") — the library usually spells them without. */
+        AUTHOR_PERIODS("Author has periods — the library usually omits them, check it"),
+        /** Author has characters a name shouldn't ("Name (", digits, symbols) — likely a bad split. */
+        AUTHOR_ODD_CHARS("Author has unusual characters — probably parsed wrong, check it"),
     }
 
     /**
@@ -320,8 +324,33 @@ object MetadataUtils {
      * "My Book - Series 1 - John Doe (epub)" → title "My Book - Series 1", author "John Doe".
      * Rules 3–5 already read the author from the end, so they're unchanged.
      */
-    private fun parseName(rawName: String, authorLast: Boolean = false): ParsedName {
-        val name = stripJunkParens(normalizeSeparators(rawName)).replace(Regex("\\s+"), " ").trim()
+    private fun parseName(rawName: String, authorLast: Boolean = false): ParsedName =
+        flagSuspiciousAuthor(splitName(rawName, authorLast))
+
+    /** Letters (incl. accents), spaces, and the punctuation real names use: hyphen, apostrophes,
+     *  and the "," / "&" multi-author separators. Anything else in an author is suspicious. */
+    private val PLAUSIBLE_AUTHOR_CHARS = Regex("""[\p{L}\p{M}\s\-'’,&]*""")
+
+    /**
+     * Flags an author that a pattern produced but that doesn't look like a clean name: periods
+     * (initials — the library mostly stores them without) or anything outside
+     * [PLAUSIBLE_AUTHOR_CHARS], like the stray "(" a bad split leaves behind. Applies to every
+     * pattern, including the otherwise-trusted " - " split; a parse already flagged keeps its
+     * own issue (it's on review either way).
+     */
+    private fun flagSuspiciousAuthor(parsed: ParsedName): ParsedName {
+        val author = parsed.author
+        if (parsed.issue != null || author.isBlank()) return parsed
+        val issue = when {
+            PLAUSIBLE_AUTHOR_CHARS.matches(author) -> return parsed
+            PLAUSIBLE_AUTHOR_CHARS.matches(author.replace(".", "")) -> ParseIssue.AUTHOR_PERIODS
+            else -> ParseIssue.AUTHOR_ODD_CHARS
+        }
+        return parsed.copy(issue = issue)
+    }
+
+    private fun splitName(rawName: String, authorLast: Boolean): ParsedName {
+        val name =stripJunkParens(normalizeSeparators(rawName)).replace(Regex("\\s+"), " ").trim()
 
         // Pattern: Author - Title (either side may itself contain " - " separated parts or a
         // "[Series NN]" tag — title and author are frequently flipped between release naming
