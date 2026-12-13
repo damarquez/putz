@@ -2906,6 +2906,31 @@ class CalibreRepository @Inject constructor(
         }
     }
 
+    // Every author name in the local metadata.db copy, for the batch sheet's author colouring
+    // (AuthorIndex). The protection split only moves books_authors_link rows, never the authors
+    // table itself (calibre_assets/protection_split.py), so authors of protected books are here
+    // too. Read-only open, one SELECT — same access pattern as checkExists. Null when the copy
+    // is missing or unreadable, so the sheet falls back to its uncoloured behaviour.
+    suspend fun loadAuthorNames(dbFile: File): List<String>? = withContext(Dispatchers.IO) {
+        if (!dbFile.exists()) return@withContext null
+        try {
+            android.database.sqlite.SQLiteDatabase.openDatabase(
+                dbFile.absolutePath,
+                null,
+                android.database.sqlite.SQLiteDatabase.OPEN_READONLY
+            ).use { db ->
+                db.rawQuery("SELECT name FROM authors", null).use { cursor ->
+                    buildList(cursor.count) {
+                        while (cursor.moveToNext()) cursor.getString(0)?.let { add(it) }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null
+        }
+    }
+
     private fun bookHasFormat(db: android.database.sqlite.SQLiteDatabase, bookId: Long, format: String): Boolean {
         return db.rawQuery(
             "SELECT 1 FROM data WHERE book = ? AND format = ?", arrayOf(bookId.toString(), format)

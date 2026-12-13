@@ -50,6 +50,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import com.damarquez.putz.util.AuthorIndex
 import com.damarquez.putz.util.MetadataUtils
 import com.damarquez.putz.util.SearchQuery
 import java.io.File
@@ -295,12 +296,30 @@ class FilesViewModel @Inject constructor(
         return fresh ?: file
     }
 
+    // Library author list for the batch sheet's author-field colouring (green = known author).
+    // Kept across drafts and rebuilt only when the local metadata.db copy has changed on disk.
+    private val _authorIndex = MutableStateFlow<AuthorIndex?>(null)
+    val authorIndex: StateFlow<AuthorIndex?> = _authorIndex.asStateFlow()
+    private var authorIndexDbModified = -1L
+
+    private fun refreshAuthorIndex() {
+        val dbFile = File(context.filesDir, "metadata.db")
+        val modified = dbFile.lastModified()
+        if (_authorIndex.value != null && modified == authorIndexDbModified) return
+        viewModelScope.launch {
+            val names = calibreRepository.loadAuthorNames(dbFile) ?: return@launch
+            _authorIndex.value = withContext(Dispatchers.Default) { AuthorIndex(names) }
+            authorIndexDbModified = modified
+        }
+    }
+
     fun startCalibreBatchDraft(files: List<PutioFile>) {
         // A previous batch's prefetch may still be running (e.g. the user reviewed a large
         // selection, cancelled, then immediately started another) — stop it before starting a
         // new one; see prefetchBatchLocalPaths/dismissCalibreBatchDraft for why it must be
         // cancellable at all.
         prefetchBatchLocalPathsJob?.cancel()
+        refreshAuthorIndex()
 
         // Files screen serves a cached folder listing outside of explicit pull-to-refresh, which
         // can be stale by weeks for a rarely-revisited folder. A stub's embedded put.io ID

@@ -53,6 +53,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -74,8 +75,12 @@ import com.damarquez.putz.data.model.PutioFile
 import com.damarquez.putz.data.repository.CalibreBookMatch
 import com.damarquez.putz.ui.components.CompactOutlinedTextField
 import com.damarquez.putz.ui.components.transientVerticalScrollbar
+import com.damarquez.putz.util.AuthorIndex
+import com.damarquez.putz.util.AuthorMatchLevel
 import com.damarquez.putz.util.MetadataUtils
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** One row of the batch send-to-Calibre draft: a selected file plus its editable title/author. */
 data class CalibreBatchDraftItem(
@@ -154,9 +159,11 @@ fun CalibreBatchDraftHost(viewModel: FilesViewModel) {
     val calibreBatchDraft by viewModel.calibreBatchDraft.collectAsState()
     val isPreparingTransfer by viewModel.isPreparingTransfer.collectAsState()
     val transferPreparationProgress by viewModel.transferPreparationProgress.collectAsState()
+    val authorIndex by viewModel.authorIndex.collectAsState()
     calibreBatchDraft?.let { draft ->
         CalibreBatchConfirmationSheet(
             items = draft,
+            authorIndex = authorIndex,
             isPreviousBatchSending = isPreparingTransfer,
             previousBatchProgress = transferPreparationProgress,
             onDismiss = { viewModel.dismissCalibreBatchDraft() },
@@ -187,6 +194,9 @@ fun CalibreBatchDraftHost(viewModel: FilesViewModel) {
 @Composable
 fun CalibreBatchConfirmationSheet(
     items: List<CalibreBatchDraftItem>,
+    // Library authors, for colouring each newly-appearing author field green/yellow/red by
+    // whether it already exists. Null while loading or without a local metadata.db copy.
+    authorIndex: AuthorIndex? = null,
     // Whether some other in-flight "prepare for Calibre" operation is running — a previous
     // batch's dispatch loop, a single-file send, an archive assembly — anything sharing
     // FilesViewModel.isPreparingTransfer's app-wide counter. Send stays enabled either way:
@@ -486,6 +496,7 @@ fun CalibreBatchConfirmationSheet(
                             sizeBytes = sizeProgress?.sizesById?.get(item.file.id) ?: item.file.size,
                             previousAuthor = items.getOrNull(index - 1)?.author,
                             authorLast = authorLast,
+                            authorIndex = authorIndex,
                             checkExists = checkExists,
                             checkExistsByUuid = checkExistsByUuid,
                             checkQueuedForSend = checkQueuedForSend,
@@ -615,6 +626,11 @@ private fun ReplaceInAllRow(
 /** Outline/label colour for an entry whose title/author split was a guess (see ParseIssue). */
 internal val ReviewColor = Color(0xFFFFA000)
 
+/** Author-field backgrounds for a newly-appearing author (see AuthorIndex): translucent so the
+ *  field text stays readable in both light and dark themes. Unknown authors keep primaryContainer. */
+private val KnownAuthorColor = Color(0xFF4CAF50).copy(alpha = 0.3f)
+private val CloseAuthorColor = Color(0xFFFFC107).copy(alpha = 0.35f)
+
 /** Why a send-to-Calibre entry is outlined, plus a "Looks right" dismiss for guessed splits
  *  ([onLooksRight] null for a missing author, which only clears by filling the field in).
  *  Shared by the batch rows and the single-file sheet. */
@@ -675,6 +691,7 @@ private fun CalibreBatchRow(
     sizeBytes: Long,
     previousAuthor: String?,
     authorLast: Boolean,
+    authorIndex: AuthorIndex?,
     checkExists: suspend (String, String, String) -> Long?,
     checkExistsByUuid: suspend (String) -> CalibreBookMatch?,
     checkQueuedForSend: (Long, String) -> Boolean,
@@ -1016,6 +1033,18 @@ private fun CalibreBatchRow(
             val isRepeatAuthor = previousAuthor != null &&
                 item.author.isNotBlank() &&
                 item.author.trim() == previousAuthor.trim()
+            // A newly-appearing author is checked against the library: green = Calibre already
+            // has it, yellow = a close variant exists (AuthorIndex.score), red (primaryContainer,
+            // the old colour) = new author — or the index isn't loaded. Matched off the main
+            // thread so a heavier fuzzy score later can't stall typing; memoized, so peek() paints
+            // an already-checked row instantly when it scrolls back into view.
+            val authorMatch by produceState(
+                initialValue = authorIndex?.takeIf { !isRepeatAuthor }?.peek(item.author),
+                item.author, isRepeatAuthor, authorIndex,
+            ) {
+                value = if (isRepeatAuthor || item.author.isBlank() || authorIndex == null) null
+                else withContext(Dispatchers.Default) { authorIndex.match(item.author) }
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CompactOutlinedTextField(
                     value = item.author,
@@ -1035,7 +1064,11 @@ private fun CalibreBatchRow(
                                 )
                             } else {
                                 Modifier.background(
-                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    color = when (authorMatch?.level) {
+                                        AuthorMatchLevel.EXACT -> KnownAuthorColor
+                                        AuthorMatchLevel.CLOSE -> CloseAuthorColor
+                                        else -> MaterialTheme.colorScheme.primaryContainer
+                                    },
                                     shape = MaterialTheme.shapes.extraSmall,
                                 )
                             }
@@ -1067,6 +1100,20 @@ private fun CalibreBatchRow(
                         tint = MaterialTheme.colorScheme.primary,
                     )
                 }
+            }
+
+            // Yellow alone doesn't say which library author it resembled — name it, and let a
+            // tap adopt the library's spelling (only that author, in a multi-author field).
+            authorMatch?.takeIf { it.level == AuthorMatchLevel.CLOSE && !isUuidMatched }?.let { match ->
+                val libraryName = match.libraryName ?: return@let
+                Text(
+                    text = "Close to \"$libraryName\" in the library — tap to use it",
+                    style = MaterialTheme.typography.bodySmall.copy(textDecoration = TextDecoration.Underline),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .padding(top = 2.dp)
+                        .clickable { onChange(item.copy(author = item.author.replace(match.author, libraryName))) },
+                )
             }
 
             // UUID/tags/toggles are rarely touched, so they start collapsed behind this chevron —
